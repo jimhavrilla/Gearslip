@@ -35,7 +35,8 @@ class AudioCaptureService : Service() {
     @Volatile private var reading = false
     private var projection: MediaProjection? = null
     private var thread: Thread? = null
-    private var mutedPhone = false
+    /** Read on the capture thread and the main thread: see [keepMuted]. */
+    @Volatile private var mutedPhone = false
 
     /**
      * Silence the phone's own speaker while the car is being fed.
@@ -52,6 +53,34 @@ class AudioCaptureService : Service() {
             mutedPhone = true
             GearslipLog.i("audio: muted the phone's speaker for the drive")
         }.onFailure { GearslipLog.w("audio: could not mute the phone: ${it.message}") }
+    }
+
+    /**
+     * The mute lands on whatever the phone plays through at that moment. Muted while the car's
+     * Bluetooth music was the output, the phone's speaker took over unmuted when the car hung up
+     * Bluetooth a second later, and the song played on the phone and in the car at once. So while
+     * the car is fed, a change of output, and a check every few seconds besides, mutes it again.
+     */
+    private fun keepMuted(why: String) {
+        if (!mutedPhone) return
+        runCatching {
+            val audio = getSystemService(android.media.AudioManager::class.java)
+            if (!muteAgain(mutedPhone, audio.isStreamMute(android.media.AudioManager.STREAM_MUSIC))) return
+            audio.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_MUTE, 0)
+            GearslipLog.i("audio: the phone's speaker was unmuted ($why) - muted it again")
+        }.onFailure { GearslipLog.w("audio: could not mute the phone again: ${it.message}") }
+    }
+
+    /** The phone's outputs changed: Bluetooth came or went. Checked once routing has settled. */
+    private val outputWatcher = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) = outputsChanged("an output came on")
+        override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>) = outputsChanged("an output went away")
+    }
+
+    private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    private fun outputsChanged(why: String) {
+        main.postDelayed({ keepMuted(why) }, OUTPUT_SETTLE_MS)
     }
 
     private fun unmutePhone() {
@@ -172,6 +201,9 @@ class AudioCaptureService : Service() {
                 record.startRecording()
                 GearslipLog.i("audio: capturing media playback at ${rate}Hz x$channels")
                 mutePhone()
+                runCatching {
+                    getSystemService(android.media.AudioManager::class.java).registerAudioDeviceCallback(outputWatcher, main)
+                }
                 CarAudio.captureStarted()
                 while (reading) {
                     val n = record.read(buffer, 0, buffer.size)
@@ -195,6 +227,7 @@ class AudioCaptureService : Service() {
                     }
                     val level = peak / 32768f
                     if (now - heardAt >= LEVEL_LOG_MS) {
+                        keepMuted("found in the regular check")
                         GearslipLog.i("audio: peak %.3f".format(level))
                         heardAt = now
                         peak = 0
@@ -216,6 +249,8 @@ class AudioCaptureService : Service() {
             } finally {
                 runCatching { record.stop() }
                 record.release()
+                runCatching { getSystemService(android.media.AudioManager::class.java).unregisterAudioDeviceCallback(outputWatcher) }
+                main.removeCallbacksAndMessages(null)
                 unmutePhone()
                 CarAudio.captureStopped()
             }
@@ -267,6 +302,12 @@ class AudioCaptureService : Service() {
         private const val BUFFER_CHUNKS = 24
         private const val LEVEL_LOG_MS = 3_000L
         private const val SILENCE_MS = 5_000L
+        /** How long after an output comes or goes the mute is checked, once Android has rerouted. */
+        private const val OUTPUT_SETTLE_MS = 500L
+
+        /** Whether the phone needs muting again: Gearslip muted it for the drive, and it isn't now. */
+        internal fun muteAgain(mutedByGearslip: Boolean, streamMuted: Boolean): Boolean =
+            mutedByGearslip && !streamMuted
 
         private var appContext: Context? = null
 
